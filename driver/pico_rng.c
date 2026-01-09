@@ -202,7 +202,10 @@ static ssize_t pico_rng_read(struct file *file, char __user *user_buffer, size_t
     int bytes_read = 0;
 	void *buffer = NULL;
 
-	LOGGER_DEBUG("inside pico_rng_read with file %p, user_buffer %p, size %ld, offset %lld\n", file, user_buffer, size, *offset);
+	LOGGER_DEBUG("inside pico_rng_read with file %p, user_buffer %p, size %ld, offset %lld", file, user_buffer, size, *offset);
+
+	if(!module_data.dev || !module_data.endpoint)
+		return -ENODEV;
 
     buffer = kmalloc(module_data.endpoint->wMaxPacketSize, GFP_USER);
 	if(!buffer)
@@ -212,10 +215,11 @@ static ssize_t pico_rng_read(struct file *file, char __user *user_buffer, size_t
 	}
 
 	bytes_read = pico_rng_read_data(buffer, module_data.endpoint->wMaxPacketSize);
-	if(!bytes_read)
+	if(bytes_read <= 0)
 	{
-		LOGGER_ERR("Failed to read data\n");
-		return -EFAULT;
+		LOGGER_ERR("Failed to read data (%d)", bytes_read);
+		kfree(buffer);
+		return (bytes_read < 0) ? bytes_read : -EIO;
 	}
 
     LOGGER_DEBUG("Copying %d bytest of random data to userspace with offset %lld\n", bytes_read, *offset);
@@ -223,7 +227,7 @@ static ssize_t pico_rng_read(struct file *file, char __user *user_buffer, size_t
 	{
         return -EFAULT;
 	}
-	
+
 	kfree(buffer);
     return bytes_read;
 }
@@ -237,6 +241,9 @@ static int pico_rng_kthread(void *data)
     int bytes_read;
 	void *buffer = NULL;
 
+	if(!module_data.dev || !module_data.endpoint)
+		return -ENODEV;
+
 	buffer = kmalloc(module_data.endpoint->wMaxPacketSize, GFP_NOWAIT);
 	if(!buffer)
 	{
@@ -247,9 +254,9 @@ static int pico_rng_kthread(void *data)
 	while (!kthread_should_stop())
 	{
 		bytes_read = pico_rng_read_data(buffer, module_data.endpoint->wMaxPacketSize);
-		if(!bytes_read)
+		if(bytes_read <= 0)
 		{
-			LOGGER_ERR("Failed to read data\n");
+			LOGGER_ERR("Failed to read data (%d)", bytes_read);
 
 			// sleep for at least a second, max 2 seconds
 			usleep_range(1000000, 2000000);
@@ -260,10 +267,11 @@ static int pico_rng_kthread(void *data)
         LOGGER_DEBUG("Adding hardware randomness\n");
 		// I would not exactly call this rng as trusted, so it will not add entropy, only random bits to the pool
 		// A trusted device would call add_hwgenerator_randomness and credit the entropy pool. For now the credit is 0 while still adding random bits.
-		add_hwgenerator_randomness(buffer, bytes_read, 0);
+		add_hwgenerator_randomness(buffer, bytes_read, 0, false);
 		LOGGER_DEBUG("Randomness added\n");
 	}
 
+	kfree(buffer);
     return 0;
 }
 
@@ -299,26 +307,30 @@ void pico_rng_kthread_stop()
  */
 static int pico_rng_read_data(void *buffer, int count)
 {
-    int retval = 0;
-	int actual_length = 0;
+    int err = 0;
+	int len = 0;
+
+	if (!module_data.dev)
+		return -ENODEV;
 
     // int usb_bulk_msg(struct usb_device *usb_dev, unsigned int pipe, void *data, int len, int *actual_length, int timeout)
 	LOGGER_DEBUG("Calling usb_bulk_msg dev %p, pipe %u, buffer %p, size %d, and timeout %d", \
 	        module_data.dev, module_data.pipe, buffer, count, timeout);
 
-    retval = usb_bulk_msg(module_data.dev, 
+    err = usb_bulk_msg(module_data.dev, 
 	                      module_data.pipe,
 						  buffer,
 						  count,
-						  &actual_length,
+						  &len,
 						  timeout);
-	
-	if(retval)
+
+	if(err)
 	{
-		return -EFAULT;
+		LOGGER_ERR("USB read failed: %pe (%d)\n", ERR_PTR(err), err);
+		return err;
 	}
 
-    return actual_length;
+    return len;
 }
 
 /**
@@ -328,7 +340,7 @@ static int __init pico_rng_driver_init(void)
 {
 	int retval = 0;
    	LOGGER_INFO("pico rng driver debut\n");
-	
+
 	retval = usb_register(&pico_rng_usb_driver);
 	if(retval)
 	{
